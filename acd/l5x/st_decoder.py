@@ -41,7 +41,10 @@ def _decode_line_text(rec: bytes, name_lookup: dict) -> Optional[str]:
 
     Marker: b'\\xff\\xfe\\xff', then 1-byte length (in UTF-16 code units),
     then length*2 bytes of UTF-16-LE text.
-    Tag references encoded as @hex_id@ are resolved via name_lookup.
+    Tag references encoded as @hex_id@ (either case) and module references
+    encoded as &hex_id: (module I/O, e.g. ``&0000abcd:2:I.Data``) are resolved
+    via name_lookup; unknown ids are left as they are. Bytes that aren't valid
+    UTF-16 become U+FFFD, so the line is kept rather than dropped.
     Returns None if the record carries no text payload.
     """
     idx = rec.find(b"\xff\xfe\xff")
@@ -51,16 +54,19 @@ def _decode_line_text(rec: bytes, name_lookup: dict) -> Optional[str]:
     sb = rec[idx + 4: idx + 4 + length * 2]
     if len(sb) < length * 2:
         return None
-    try:
-        text = sb.decode("utf-16-le")
-    except Exception:
-        return None
-    for tag in re.findall(r"@[0-9a-f]+@", text):
-        tid = int(tag[1:-1], 16)
-        nm = name_lookup.get(tid)
-        if nm:
-            text = text.replace(tag, nm)
-    return text
+    text = sb.decode("utf-16-le", errors="replace")
+    text = re.sub(
+        r"@([0-9A-Fa-f]{1,8})@",
+        lambda m: name_lookup.get(int(m.group(1), 16)) or m.group(0),
+        text,
+    )
+    return re.sub(
+        r"&([0-9A-Fa-f]{8}):",
+        lambda m: (name_lookup[int(m.group(1), 16)] + ":")
+        if name_lookup.get(int(m.group(1), 16))
+        else m.group(0),
+        text,
+    )
 
 
 def _decode_index_record(idx_rec: bytes, line_recs: dict[int, bytes],
@@ -138,8 +144,12 @@ class STDecoder:
         }
 
         # Comps object_id set — used to root the chain
-        cur.execute("SELECT object_id FROM comps")
-        self._comps_ids: set[int] = {int(r[0]) for r in cur.fetchall()}
+        cur.execute("SELECT object_id, parent_id, comp_name FROM comps")
+        self._comps_tree: dict[int, tuple[int, str]] = {
+            int(oid): (int(pid), name) for oid, pid, name in cur.fetchall()
+        }
+        self._comps_ids: set[int] = set(self._comps_tree)
+        self._scoped: dict[Optional[int], dict] = {}
 
         # Cache: comps_id → ordered lines (populated lazily)
         self._cache: dict[int, Optional[list[str]]] = {}
@@ -164,7 +174,7 @@ class STDecoder:
             comps_id = desc_pid
             if comps_id in seen_comps:
                 continue
-            lines = self._decode_from_desc(desc_oid)
+            lines = self._decode_from_desc(desc_oid, self._lookup_for(comps_id))
             if lines is not None:
                 seen_comps.add(comps_id)
                 name = self._name_lookup.get(comps_id, f"<{comps_id}>")
@@ -185,7 +195,7 @@ class STDecoder:
         for desc_oid in self._children.get(comps_id, []):
             if desc_oid not in self._oid_to_rec:
                 continue
-            lines = self._decode_from_desc(desc_oid)
+            lines = self._decode_from_desc(desc_oid, self._lookup_for(comps_id))
             if lines is not None:
                 self._cache[comps_id] = lines
                 return lines
@@ -195,7 +205,33 @@ class STDecoder:
 
     # ── Private ──────────────────────────────────────────────────────────────
 
-    def _decode_from_desc(self, desc_oid: int) -> Optional[list[str]]:
+    def _program_of(self, oid: int, collection: str) -> Optional[int]:
+        """The program that owns oid through a collection of the given name
+        (RxTagCollection for a tag, RxRoutineCollection for a routine)."""
+        coll, _ = self._comps_tree.get(oid, (None, ""))
+        owner, coll_name = self._comps_tree.get(coll, (None, ""))
+        if coll_name != collection:
+            return None
+        owner_parent, _ = self._comps_tree.get(owner, (None, ""))
+        if self._comps_tree.get(owner_parent, (None, ""))[1] != "RxProgramCollection":
+            return None
+        return owner
+
+    def _lookup_for(self, routine_id: int) -> dict:
+        """name_lookup as the routine sees it: a tag of another program is
+        written ``\\Program.Tag``, as Studio 5000 writes it; the routine's own
+        program's tags and controller tags are plain."""
+        own = self._program_of(routine_id, "RxRoutineCollection")
+        if own not in self._scoped:
+            scoped = dict(self._name_lookup)
+            for oid, name in self._name_lookup.items():
+                prog = self._program_of(oid, "RxTagCollection")
+                if prog is not None and prog != own:
+                    scoped[oid] = "\\" + self._comps_tree[prog][1] + "." + name
+            self._scoped[own] = scoped
+        return self._scoped[own]
+
+    def _decode_from_desc(self, desc_oid: int, name_lookup: Optional[dict] = None) -> Optional[list[str]]:
         """Walk aspects → index records under desc_oid; return the best decoded lines."""
         best: Optional[list[str]] = None
 
@@ -210,7 +246,9 @@ class STDecoder:
                     for gc in self._children.get(child_oid, [])
                     if gc in self._oid_to_rec
                 }
-                decoded = _decode_index_record(idx_rec, line_recs, self._name_lookup)
+                decoded = _decode_index_record(
+                    idx_rec, line_recs, self._name_lookup if name_lookup is None else name_lookup
+                )
                 if decoded and (best is None or len(decoded) > len(best)):
                     best = decoded
 
