@@ -107,10 +107,35 @@ class RxGeneric:
     def from_bytes(raw: bytes):
         raw = bytes(raw)
         if len(raw) >= 82 and struct.unpack_from("<I", raw, 74)[0] == len(raw) - 74:
-            return GeneratedRxGeneric.from_bytes(raw)
+            return _with_trailing_attribute_01(raw, GeneratedRxGeneric.from_bytes(raw))
         if len(raw) >= 32 and struct.unpack_from("<I", raw, 24)[0] in (
             len(raw) - 28,
             len(raw) - 24,
         ):
             return LegacyRxGeneric(raw)
         return GeneratedRxGeneric.from_bytes(raw)
+
+
+class _TrailingAttribute:
+    def __init__(self, attribute_id: int, value: bytes):
+        self.attribute_id = attribute_id
+        self.len_value = len(value) + 4
+        self.value = value
+
+
+def _with_trailing_attribute_01(raw: bytes, parsed):
+    """The generated parser reads count_record - 1 attributes: the last one
+    declares 4 bytes more than the record holds (see LastAttributeRecord), so
+    it is left out. When that last attribute is ext[0x01] -- module identities
+    and the controller revision are read from its start -- add it, cut short by
+    those 4 bytes. The rest are left out rather than returned
+    truncated (an alias path would lose its last characters)."""
+    if any(item.attribute_id == 0x01 for item in parsed.extended_records):
+        return parsed
+    offset = 0x52 + sum(8 + len(bytes(item.value)) for item in parsed.extended_records)
+    if offset + 8 > len(raw):
+        return parsed
+    attribute_id, length = struct.unpack_from("<II", raw, offset)
+    if attribute_id == 0x01 and offset + 8 + length == len(raw) + 4:
+        parsed.extended_records.append(_TrailingAttribute(0x01, raw[offset + 8 :]))
+    return parsed

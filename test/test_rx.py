@@ -495,3 +495,28 @@ def test_legacy_rx_last_attribute_short_header():
         (0x6E, b"\x01" * 12),
         (0x6A, b""),
     ]
+
+
+def _modern_rx(attributes, cip_type=0x69):
+    """An Rx record whose last attribute declares 4 bytes more than
+    the record holds."""
+    raw = bytearray(74)
+    struct.pack_into("<HH", raw, 10, cip_type, 0)
+    raw.extend(struct.pack("<II", 0, len(attributes)))
+    for attribute_id, value in attributes:
+        raw.extend(struct.pack("<II", attribute_id, len(value)) + value)
+    del raw[-4:]
+    struct.pack_into("<I", raw, 74, len(raw) - 74)
+    return bytes(raw)
+
+
+def test_modern_rx_trailing_attribute_01_is_kept():
+    identity = bytes(range(1, 33))
+    parsed = RxGeneric.from_bytes(_modern_rx([(0x6C, b"\x05" * 8), (0x01, identity)]))
+    attributes = {a.attribute_id: bytes(a.value) for a in parsed.extended_records}
+    assert attributes == {0x6C: b"\x05" * 8, 0x01: identity[:-4]}
+
+
+def test_modern_rx_other_trailing_attribute_is_left_out():
+    parsed = RxGeneric.from_bytes(_modern_rx([(0x01, b"\x01" * 16), (0x65, "Tag.Member\0".encode("utf-16-le"))]))
+    assert [a.attribute_id for a in parsed.extended_records] == [0x01]
