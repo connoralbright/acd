@@ -57,3 +57,42 @@ def test_modern_region_map_wins_legacy_length_collision():
     assert ExportL5x._parse_region_map(bytes(record)) == [
         (4, 1, 2, 3, bytes(record[0x4E:]))
     ]
+
+
+def _modern_region_map(entries, stale_length=False):
+    body = b"".join(
+        (parent).to_bytes(4, "little") + (unknown).to_bytes(4, "little")
+        + (seq).to_bytes(4, "little") + (oid).to_bytes(4, "little")
+        for oid, parent, unknown, seq in entries
+    )
+    length = 20 if stale_length else len(body) + 4
+    return bytes(0x4A) + length.to_bytes(4, "little") + body
+
+
+def _copy(identifier, record, name="Region Map", record_type=0x101):
+    return identifier, (5, 0, name, 0, record_type, record)
+
+
+def test_largest_comps_copy_is_kept_when_it_decodes():
+    small = _copy(0xFAFA, _modern_region_map([(1, 7, 0, 0)]))
+    large = _copy(0xFDFD, _modern_region_map([(1, 7, 0, 0), (2, 7, 1, 1)]))
+    assert ExportL5x._pick_comps_copy([small, large]) is large[1]
+
+
+def test_region_map_copy_with_a_stale_length_falls_back_to_one_that_reads():
+    current = _copy(0xFAFA, _modern_region_map([(1, 7, 0, 0), (2, 7, 1, 1)]))
+    stale = _copy(0xFDFD, _modern_region_map([(1, 7, 0, 0), (9, 7, 1, 1), (8, 7, 2, 2)], stale_length=True))
+    other_type = _copy(0xFAFA, _modern_region_map([(1, 7, 0, 0)]), record_type=0x202)
+    assert ExportL5x._pick_comps_copy([stale, other_type, current]) is current[1]
+    # nothing better: the largest stays
+    assert ExportL5x._pick_comps_copy([stale, other_type]) is stale[1]
+
+
+def test_rx_copy_that_does_not_parse_falls_back_to_one_that_does():
+    import struct
+
+    good = bytearray(74) + struct.pack("<II", 4, 0)       # modern Rx, no attributes
+    struct.pack_into("<I", good, 74, len(good) - 74)
+    broken = _copy(0xFDFD, b"\xff" * 200, name="Tag1")
+    readable = _copy(0xFAFA, bytes(good), name="Tag1")
+    assert ExportL5x._pick_comps_copy([broken, readable]) is readable[1]

@@ -25,6 +25,7 @@ from acd.l5x.elements import (
 from acd.record.comments import CommentsRecord
 from acd.record.comps import CompsRecord
 from acd.record.nameless import NamelessRecord
+from acd.record.rx import RxGeneric
 from acd.record.sbregion import SbRegionRecord
 
 
@@ -139,14 +140,16 @@ class ExportL5x:
         # appears twice in Comps.Dat with different record_type values), keep the entry
         # with the largest record because the smaller/later entry is typically a truncated
         # or partial record (e.g. record_type=271 vs 259 for routines) that fails to parse
-        # correctly with RxGeneric. The full record is always the largest one.
-        comps_by_id = {}
+        # correctly with RxGeneric. The full record is usually the largest one; when
+        # it doesn't decode, another copy that does is used (see _pick_comps_copy).
+        copies_by_id: Dict[int, List[Tuple[int, tuple]]] = {}
         for record in comps_db.records.record:
             t = CompsRecord.parse(record)
             if t is not None:
-                oid = t[0]
-                if oid not in comps_by_id or len(t[5]) > len(comps_by_id[oid][5]):
-                    comps_by_id[oid] = t
+                copies_by_id.setdefault(t[0], []).append((record.identifier, t))
+        comps_by_id = {
+            oid: self._pick_comps_copy(copies) for oid, copies in copies_by_id.items()
+        }
         self._cur.executemany("INSERT INTO comps VALUES (?,?,?,?,?,?)", comps_by_id.values())
         self._db.commit()
 
@@ -383,6 +386,54 @@ class ExportL5x:
                     f"could be any of {n_candidates} rungs; that rung will be missing "
                     "from the export"
                 )
+
+    @staticmethod
+    def _comps_copy_decodes(t) -> bool:
+        """The copy's payload reads as what it is: a Region Map whose own length
+        field describes it, or an Rx record the parser accepts."""
+        payload = bytes(t[5])
+        if t[2] == "Region Map":
+            return ExportL5x._region_map_length_ok(payload)
+        try:
+            RxGeneric.from_bytes(payload)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
+    def _pick_comps_copy(copies):
+        """Choose one of an object's copies in Comps.Dat: the largest, unless it
+        doesn't decode and another copy of the same record type does (0xFAFA
+        copies first, then the largest). The largest copy of a Region Map can be
+        an older 0xFDFD one whose stored length is stale and which references
+        only part of the routines' live rungs, while the 0xFAFA copy is current
+        and references all of them."""
+        largest = max(copies, key=lambda c: len(c[1][5]))[1]
+        if len(copies) == 1 or ExportL5x._comps_copy_decodes(largest):
+            return largest
+        others = sorted(
+            (c for c in copies if c[1] is not largest and c[1][4] == largest[4]),
+            key=lambda c: (c[0] != 0xFAFA, -len(c[1][5])),
+        )
+        return next(
+            (t for _, t in others if ExportL5x._comps_copy_decodes(t)), largest
+        )
+
+    @staticmethod
+    def _region_map_length_ok(record) -> bool:
+        """The Region Map record's own length field (modern at 0x4A, legacy at
+        0x18) matches its size, so _parse_region_map needn't search for an
+        alignment."""
+        if len(record) == 0x4A:
+            return True
+        if len(record) >= 78 and struct.unpack_from("<I", record, 0x4A)[0] == len(record) - 0x4A:
+            return (len(record) - 0x4E) % 16 in (0, 12)
+        if len(record) >= 28 and struct.unpack_from("<I", record, 0x18)[0] in (
+            len(record) - 0x1C,
+            len(record) - 0x18,
+        ):
+            return (len(record) - 0x1C) % 16 == 0
+        return False
 
     @staticmethod
     def _find_region_map_alignment(record, known_rung_ids):
